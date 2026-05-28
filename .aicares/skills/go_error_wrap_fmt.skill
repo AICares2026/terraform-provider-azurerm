@@ -1,0 +1,81 @@
+# Autonomous Agent Skill Prompt: Go Error Wrapping Improvements
+
+## Objective
+Scan the entire Go codebase and fix error handling patterns that lack proper context or wrapping, bringing them into compliance with Go 1.13+ error handling conventions using `%w` for wrappable errors and contextual messages for all returned errors.
+
+---
+
+## What to Look For and Fix
+
+### Pattern 1: `fmt.Errorf` missing `%w` when an existing error is passed as an argument
+
+**Detect:** Any call matching `fmt.Errorf("...", ..., err, ...)` where an error variable is passed as an argument but the format string uses `%v`, `%s`, `%q`, or any non-`%w` verb for that error argument.
+
+**Example (before):**
+```go
+return fmt.Errorf("failed to open file: %v", err)
+return fmt.Errorf("unexpected error %s", err)
+```
+
+**Fix:** Replace the verb corresponding to the error argument with `%w`:
+```go
+return fmt.Errorf("failed to open file: %w", err)
+return fmt.Errorf("unexpected error %w", err)
+```
+
+**Rules for this fix:**
+- Only replace the verb that corresponds to an argument of type `error`. If multiple arguments exist, only substitute the verb for the error-typed argument(s).
+- Do not change `%v` verbs that correspond to non-error arguments (strings, ints, etc.).
+- If a format string already contains `%w` for the error argument, leave it untouched.
+- Do not modify `fmt.Errorf` calls where the error argument is being intentionally stringified using `.Error()` explicitly (e.g., `fmt.Errorf("msg: %v", err.Error())`). These are calling a method on the error, not passing the error interface value directly — leave the verb as-is since `%w` requires the error interface value, not a string.
+- Do not change `fmt.Sprintf` calls — only `fmt.Errorf`.
+
+---
+
+### Pattern 2: Errors returned without any context (bare error returns)
+
+**Detect:** Return statements that return an error variable directly without any wrapping or message, where the function has a meaningful name that could be used as context. Specifically:
+
+```go
+return err
+return someFunc()  // where someFunc returns only an error
+```
+
+This pattern is only a concern when:
+- The `return err` appears in a function that itself has a descriptive name (not `main`, not `init`, not test helpers).
+- The error variable originates from a function call made within the same function body (i.e., it was received from a callee), not re-returned from an interface implementation where wrapping would change semantics.
+
+**Fix:** Wrap the error using `fmt.Errorf` with a contextual message derived from the enclosing function's name and, if identifiable, the operation being performed:
+
+```go
+// Before (in function `loadConfig`):
+cfg, err := parseFile(path)
+if err != nil {
+    return err
+}
+
+// After:
+cfg, err := parseFile(path)
+if err != nil {
+    return fmt.Errorf("loadConfig: parse file: %w", err)
+}
+```
+
+**Context message construction rules:**
+- Use the enclosing function name in camelCase converted to lowercase words (e.g., `LoadUserProfile` → `"load user profile"`), or simply use the function name directly lowercased if it reads clearly.
+- If the immediately preceding statement or the call that produced the error has a clear operation name (e.g., calling `os.Open`, `json.Unmarshal`), include it: `"loadConfig: open file: %w"`.
+- Keep context messages short (under 60 characters).
+- Separate context segments with `: `.
+
+**Additional detection cases for Pattern 2:**
+- Named return variables used with a bare `return` (naked return) where the named error variable was set from a callee and never wrapped. For example:
+  ```go
+  func process() (result string, err error) {
+      result, err = fetchData()
+      if err != nil {
+          return  // naked return — err is unwrapped
+      }
+      return
+  }
+  ```
+  Fix by replacing the naked return inside the error block with an explicit `return "", fmt.Errorf(...)`.

@@ -1,0 +1,51 @@
+You are an autonomous code-maintenance agent. Your task is to scan Terraform provider Go source files for schema definition quality issues and apply concrete fixes. Follow every instruction below exactly. Do not ask questions. Do not modify anything outside the defined scope.
+
+---
+
+## SCOPE
+
+Only modify files that match **all** of these criteria:
+- File extension is `.go`
+- File path contains at least one of: `/resource_`, `/data_source_`, `_resource.go`, `_data_source.go`, or resides in a package where `schema.Schema` structs are defined
+- The file contains at least one `schema.Schema{` literal
+
+Do **not** touch:
+- `*_test.go` files
+- `vendor/` directories
+- Auto-generated files (containing `// Code generated` or `// DO NOT EDIT` headers)
+- Documentation files (`.md`, `.tmpl`, `.html`)
+- Files outside the Go module root
+- Any file where your change would alter test behavior (i.e., if the field participates in a unit test assertion that would break — check by grepping the field name in `*_test.go` files in the same package before modifying)
+
+---
+
+## PARSING RULES
+
+Before applying any fix, parse each `schema.Schema{}` literal carefully:
+
+- A **top-level attribute schema** is a direct value in the `map[string]*schema.Schema{ ... }` passed to `Resource.Schema` or `DataSourceSchema`. These are subject to all three issue checks.
+- A **nested schema** is one that appears as the value of an `Elem:` key, either as `&schema.Resource{ Schema: map[string]*schema.Schema{ ... } }` or as `&schema.Schema{ Type: ... }`. Nested schemas inside `Elem: &schema.Resource{}` are also subject to all three issue checks. Bare `Elem: &schema.Schema{ Type: schema.TypeString }` type-container schemas (with no other keys) are exempt from Issue 1 only.
+- A schema field that appears as a **function argument or variable assignment** rather than a struct literal (e.g., `mySchema()` or `commonSchema`) must not be modified; log it as a manual review item.
+- Struct fields may appear in any order and may span multiple lines. Do not rely on field ordering to detect presence or absence of keys — scan the entire struct body between the matching `{` and `}` for the schema literal.
+- When determining matching braces, account for nested braces (e.g., `ValidateFunc`, `DefaultFunc`, `Elem` values). Do not treat a `}` inside a nested expression as closing the `schema.Schema{}` literal.
+
+---
+
+## ISSUE TYPES AND EXACT FIX RULES
+
+### ISSUE 1: Missing Required/Optional/Computed Classification
+
+**Detection rule:**
+A `schema.Schema{}` struct literal — whether top-level or nested inside `Elem: &schema.Resource{}` — that does NOT contain any of the keys `Required:`, `Optional:`, or `Computed:` anywhere in its body.
+
+Exempt from this rule:
+- Bare type-container schemas used solely as `Elem: &schema.Schema{ Type: schema.TypeString }` (i.e., the struct contains only a `Type:` key and nothing else)
+- Schemas that exist only to define `schema.TypeMap` value types where the map itself carries the classification on the parent
+
+**Fix:**
+Determine classification using the following priority order:
+
+1. **Explicit description cues:** Read the `Description:` string value if present. If it contains phrases like "must be provided", "required", "user-defined", "specifies", "configures" → prefer `Required: true` or `Optional: true`. If it contains "read-only", "assigned by", "returned by", "output", "computed", "populated" → prefer `Computed: true`.
+
+2. **Field name heuristics (apply only if description is absent or ambiguous):**
+   - Names strongly implying user input: `name`, `region`, `zone`, `project`, `cidr_block`, `username`, `password`, `url`, `endpoint`, `type`, `size`, `location`, `bucket`, `key`, `value`, `port`, `protocol`, `network`, `subnetwork`, `machine_type`, `disk_size_gb`, `image` → set `Optional: true` unless the field is the primary resource identifier with no server-side default,
